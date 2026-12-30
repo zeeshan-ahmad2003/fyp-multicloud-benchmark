@@ -1,11 +1,18 @@
+import io
 import os
 import uuid
 
-from flask import Flask, request, send_from_directory
+import boto3
+from botocore.exceptions import ClientError
+from flask import Flask, request, send_file, send_from_directory
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+# If BUCKET_NAME is set, photos go to S3. If not, they are saved on this computer.
+BUCKET = os.environ.get("BUCKET_NAME")
+s3 = boto3.client("s3") if BUCKET else None
 
 os.makedirs("originals", exist_ok=True)
 os.makedirs("resized", exist_ok=True)
@@ -85,6 +92,14 @@ document.querySelector("form").onsubmit = e => {
 </html>"""
 
 
+def save(key, data, content_type):
+    if BUCKET:
+        s3.put_object(Bucket=BUCKET, Key=key, Body=data, ContentType=content_type)
+    else:
+        with open(key, "wb") as f:
+            f.write(data)
+
+
 @app.get("/")
 def home():
     return PAGE
@@ -107,11 +122,15 @@ def upload():
         return "This file is not a supported image", 400
 
     name = uuid.uuid4().hex
-    image.save(f"originals/{name}.jpg", quality=95)
+    original = io.BytesIO()
+    image.save(original, "JPEG", quality=95)
+    save(f"originals/{name}.jpg", original.getvalue(), "image/jpeg")
 
     image.thumbnail((800, 800))
-    image.save(f"resized/{name}.webp", quality=80)
-    after = os.path.getsize(f"resized/{name}.webp") / 1024
+    small = io.BytesIO()
+    image.save(small, "WEBP", quality=80)
+    save(f"resized/{name}.webp", small.getvalue(), "image/webp")
+    after = len(small.getvalue()) / 1024
 
     result = f"""
     <div class="card">
@@ -125,7 +144,15 @@ def upload():
 
 @app.get("/resized/<filename>")
 def resized(filename):
-    return send_from_directory("resized", filename)
+    if not BUCKET:
+        return send_from_directory("resized", filename)
+    try:
+        item = s3.get_object(Bucket=BUCKET, Key=f"resized/{filename}")
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "NoSuchKey":
+            return "Photo not found", 404
+        raise
+    return send_file(io.BytesIO(item["Body"].read()), mimetype="image/webp")
 
 
 if __name__ == "__main__":
